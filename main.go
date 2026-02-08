@@ -3,11 +3,14 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"github.com/openai/openai-go/v3"
 	_ "github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
+	"github.com/openai/openai-go/v3/shared"
 	"os"
+	"strings"
 )
 
 /**
@@ -64,16 +67,86 @@ func (agent *Agent) Run() error {
 		}
 		conversation = append(conversation, openai.UserMessage(message))
 
-		chatResponse, err := agent.openAiClient.Chat.Completions.New(context.Background(), openai.ChatCompletionNewParams{
-			Messages: conversation,
-			Model:    openai.ChatModelGPT4_1,
-		})
-		if err != nil {
-			fmt.Println("error from open ai api", err)
-			continue
+		for {
+
+			listFileTool := fileTool{}
+
+			chatResponse, err := agent.openAiClient.Chat.Completions.New(context.Background(), openai.ChatCompletionNewParams{
+				Messages: conversation,
+				Model:    openai.ChatModelGPT4_1,
+				Tools: []openai.ChatCompletionToolUnionParam{
+					listFileTool.GetOpenAiTool(),
+				},
+			})
+			if err != nil {
+				fmt.Println("error from open ai api", err)
+				continue
+			}
+
+			conversation = append(conversation, chatResponse.Choices[0].Message.ToParam())
+			if len(chatResponse.Choices[0].Message.ToolCalls) > 0 {
+				for _, toolCall := range chatResponse.Choices[0].Message.ToolCalls {
+					args := make(map[string]interface{})
+					err = json.Unmarshal([]byte(toolCall.Function.Arguments), &args)
+					if err != nil {
+						fmt.Println("Error unmarshalling tool call function arguments for function ", toolCall.Function.Name, err)
+						conversation = append(conversation, openai.ToolMessage(err.Error(), toolCall.ID))
+						continue
+					}
+					toolResponse := ""
+					switch toolCall.Function.Name {
+					case "list_files":
+						toolResponse = listFileTool.Execute(args)
+					default:
+						toolResponse = "tool not found"
+					}
+					conversation = append(conversation, openai.ToolMessage(toolResponse, toolCall.ID))
+				}
+				continue
+			}
+
+			fmt.Println("Open ai response: ", chatResponse.Choices[0].Message.Content)
+			break
 		}
-		conversation = append(conversation, chatResponse.Choices[0].Message.ToParam())
-		fmt.Println("Open ai response: ", chatResponse.Choices[0].Message.Content)
 	}
 	return nil
+}
+
+type fileTool struct {
+}
+
+func (f *fileTool) GetOpenAiTool() openai.ChatCompletionToolUnionParam {
+	return openai.ChatCompletionFunctionTool(shared.FunctionDefinitionParam{
+		Name:        "list_files",
+		Description: openai.String("Tool used for listing files in the given directory path in parameters, use this tool when you want to list files"),
+		Parameters: map[string]interface{}{
+			"type": "object",
+			"properties": map[string]interface{}{
+				"directory_path": map[string]interface{}{
+					"type":        "string",
+					"description": "directory path for which you want the list eg. ./ or ../ or ./Desktop/someFolder",
+				},
+			},
+			"required": []string{"directory_path"},
+		},
+	})
+}
+
+func (f *fileTool) Execute(args map[string]any) string {
+	dirPath, _ := args["directory_path"].(string)
+	if dirPath == "" {
+		return "directory_path is required"
+	}
+
+	entries, err := os.ReadDir(dirPath)
+	if err != nil {
+		return fmt.Sprintf("failed to read dir %q with err %v", dirPath, err)
+	}
+
+	names := []string{}
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+
+	return strings.Join(names, "\n")
 }
